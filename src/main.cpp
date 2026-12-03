@@ -1,274 +1,345 @@
-// Problema 6 - Coloración de grafos sobre ego-Facebook (SNAP) en C++17
-// Generar dataset: python3 scripts/descargar_mapa.py   (o: make dataset)
-// Compilar:        g++ -std=c++17 -O2 src/main.cpp -o output/main   (o: make)
-// Ejecutar:        ./output/main output/facebook.txt   (o: make run)
-
-// Asignar recursos a usuarios conectados de forma que dos usuarios relacionados
-// nunca reciban el mismo recurso. Se busca el minimo numero de grupos (colores).
-
-// El minimo exacto (numero cromatico) es NP-dificil, asi que se calcula:
-//   - Cota superior: coloracion heuristica (degeneracion, DSATUR y mejora
-//     con iterated greedy).
-//   - Cota inferior: tamano de una clique (usuarios todos conectados entre si
-//     necesitan colores distintos).
-// Si ambas cotas coinciden, la solucion es optima.
-//
-// El grafo se lee de output/facebook.txt, generado por scripts/descargar_mapa.py.
-
 #include <algorithm>
-#include <chrono>
-#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
-#include <numeric>
-#include <random>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
-using namespace std;
-using Grafo = vector<vector<int>>;
+using Id = long long;
 
-// ---------------------------------------------------------------- lectura
-bool cargarGrafo(const string& ruta, Grafo& ady) {
-    ifstream in(ruta);
-    if (!in) {
-        cerr << "No se pudo abrir " << ruta
-             << " (ejecuta 'make dataset' primero)\n";
-        return false;
-    }
-    int n, m;
-    in >> n >> m;
-    ady.assign(n, {});
-    int u, v;
-    while (in >> u >> v) {
-        if (u == v) continue;
-        ady[u].push_back(v);
-        ady[v].push_back(u);
-    }
-    for (auto& vec : ady) {  // ordenar y quitar duplicados
-        sort(vec.begin(), vec.end());
-        vec.erase(unique(vec.begin(), vec.end()), vec.end());
-    }
-    return true;
-}
+struct Nodo {
+    Id id;
+    std::string nombre;
+    std::string imagen;
+};
 
-// ---------------------------------------------------------------- utilidades
-int numColores(const vector<int>& color) {
-    return color.empty() ? 0 : *max_element(color.begin(), color.end()) + 1;
-}
+struct Arco {
+    int destino;
+    int cant_req;
+    int cant_prod;
+    std::string estacion;
+};
 
-// Comprueba que ningun par de usuarios conectados comparte color.
-bool esValida(const Grafo& ady, const vector<int>& color) {
-    for (int u = 0; u < (int)ady.size(); u++) {
-        if (color[u] < 0) return false;
-        for (int v : ady[u])
-            if (color[u] == color[v]) return false;
-    }
-    return true;
-}
+struct AristaVisual {
+    int origen;
+    int destino;
+    int cant_req;
+    int cant_prod;
+    std::string estacion;
+};
 
-// Menor color no usado por los vecinos ya coloreados de u.
-int menorColorLibre(const Grafo& ady, const vector<int>& color, int u,
-                    vector<int>& marca, int sello) {
-    for (int v : ady[u])
-        if (color[v] >= 0) marca[color[v]] = sello;
-    int c = 0;
-    while (marca[c] == sello) c++;
-    return c;
-}
+struct ArbolCrafteo {
+    int nodo_raiz;
+    int profundidad;
+    int total_nodos;
+    std::vector<int> nodos;
+    std::vector<AristaVisual> aristas;
+};
 
-// ---------------------------------------------------------------- heuristicas
-// Orden de degeneracion (smallest-last): se quita repetidamente el nodo de
-// menor grado. Colorear en orden inverso usa a lo sumo (degeneracion + 1) colores.
-vector<int> colorearDegeneracion(const Grafo& ady, int& degeneracion) {
-    int n = ady.size();
-    vector<int> grado(n), orden;
-    vector<char> quitado(n, 0);
-    int maxG = 0;
-    for (int i = 0; i < n; i++) {
-        grado[i] = ady[i].size();
-        maxG = max(maxG, grado[i]);
-    }
-    vector<vector<int>> cubo(maxG + 1);
-    for (int i = 0; i < n; i++) cubo[grado[i]].push_back(i);
+class Grafo {
+public:
+    explicit Grafo(const std::string& nombre_archivo) {
+        std::ifstream archivo(nombre_archivo);
+        if (!archivo) {
+            throw std::runtime_error("No se puede abrir " + nombre_archivo);
+        }
 
-    degeneracion = 0;
-    int g = 0;
-    for (int k = 0; k < n; k++) {
-        g = 0;
-        int u = -1;
-        for (; g <= maxG && u < 0; g++) {
-            while (!cubo[g].empty()) {
-                int c = cubo[g].back();
-                cubo[g].pop_back();
-                if (!quitado[c] && grado[c] == g) { u = c; break; }
+        int cantidad_nodos;
+        if (!(archivo >> cantidad_nodos) || cantidad_nodos <= 0) {
+            throw std::runtime_error("El fichero no contiene un número válido de nodos.");
+        }
+        std::string linea;
+        std::getline(archivo, linea);
+
+        nodos_.reserve(cantidad_nodos);
+        adyacencia_.resize(cantidad_nodos);
+
+        for (int i = 0; i < cantidad_nodos; ++i) {
+            if (!std::getline(archivo, linea)) {
+                throw std::runtime_error("Fin inesperado leyendo nodos.");
+            }
+            const std::size_t tab1 = linea.find('\t');
+            const std::size_t tab2 = (tab1 != std::string::npos) ? linea.find('\t', tab1 + 1) : std::string::npos;
+            if (tab1 == std::string::npos || tab2 == std::string::npos) {
+                throw std::runtime_error("Formato inválido en línea de nodo: " + linea);
+            }
+
+            Nodo nodo{};
+            nodo.id = std::stoll(linea.substr(0, tab1));
+            nodo.nombre = linea.substr(tab1 + 1, tab2 - tab1 - 1);
+            nodo.imagen = linea.substr(tab2 + 1);
+            if (!nodo.imagen.empty() && nodo.imagen.back() == '\r') {
+                nodo.imagen.pop_back();
+            }
+
+            indice_[nodo.id] = i;
+            nodos_.push_back(std::move(nodo));
+        }
+
+        int cantidad_arcos;
+        if (!(archivo >> cantidad_arcos) || cantidad_arcos < 0) {
+            throw std::runtime_error("El fichero no contiene un número válido de arcos.");
+        }
+        std::getline(archivo, linea);
+
+        for (int i = 0; i < cantidad_arcos; ++i) {
+            if (!std::getline(archivo, linea)) {
+                throw std::runtime_error("Fin inesperado leyendo arcos.");
+            }
+            const std::size_t tab = linea.find('\t');
+            const std::string parte_num = (tab != std::string::npos) ? linea.substr(0, tab) : linea;
+            std::string estacion = (tab != std::string::npos) ? linea.substr(tab + 1) : "By Hand";
+            if (!estacion.empty() && estacion.back() == '\r') {
+                estacion.pop_back();
+            }
+
+            std::istringstream iss(parte_num);
+            Id origen, destino;
+            int cant_req, cant_prod;
+            if (!(iss >> origen >> destino >> cant_req >> cant_prod)) {
+                throw std::runtime_error("No se pudo leer un arco del fichero.");
+            }
+
+            if (indice_.count(origen) && indice_.count(destino)) {
+                adyacencia_[indice_.at(origen)].push_back(
+                    {indice_.at(destino), cant_req, cant_prod, std::move(estacion)});
             }
         }
-        g--;
-        degeneracion = max(degeneracion, g);
-        quitado[u] = 1;
-        orden.push_back(u);
-        for (int v : ady[u])
-            if (!quitado[v]) { grado[v]--; cubo[grado[v]].push_back(v); }
     }
-    reverse(orden.begin(), orden.end());
 
-    vector<int> color(n, -1), marca(maxG + 2, -1);
-    int sello = 0;
-    for (int u : orden) color[u] = menorColorLibre(ady, color, u, marca, sello++);
-    return color;
-}
+    // Recorre todo el grafo mediante DFS y devuelve el Top 10 de árboles de crafteo más complejos
+    std::vector<ArbolCrafteo> dfs() const {
+        const int n = static_cast<int>(nodos_.size());
+        std::vector<ArbolCrafteo> candidatos;
 
-// DSATUR: en cada paso se colorea el nodo con mas colores distintos entre sus
-// vecinos (saturacion); a igualdad, el de mayor grado.
-vector<int> colorearDSATUR(const Grafo& ady) {
-    int n = ady.size();
-    int maxG = 0;
-    for (auto& v : ady) maxG = max(maxG, (int)v.size());
+        for (int i = 0; i < n; ++i) {
+            if (adyacencia_[i].empty()) continue;  // Ignorar materias primas sin crafteo
 
-    vector<int> color(n, -1), sat(n, 0), marca(maxG + 2, -1);
-    vector<vector<char>> vecinoUsa(n, vector<char>(maxG + 2, 0));
+            std::vector<int> estado(n, 0);  // 0 = no visitado, 1 = en pila, 2 = completado
+            std::unordered_set<int> nodos_visitados;
+            std::vector<AristaVisual> aristas_arbol;
 
-    int sello = 0;
-    for (int k = 0; k < n; k++) {
-        int mejor = -1;
-        for (int u = 0; u < n; u++) {
-            if (color[u] >= 0) continue;
-            if (mejor < 0 || sat[u] > sat[mejor] ||
-                (sat[u] == sat[mejor] && ady[u].size() > ady[mejor].size()))
-                mejor = u;
+            const int prof = dfs_explorar(i, estado, nodos_visitados, aristas_arbol);
+
+            ArbolCrafteo arbol{};
+            arbol.nodo_raiz = i;
+            arbol.profundidad = prof;
+            arbol.total_nodos = static_cast<int>(nodos_visitados.size());
+            arbol.nodos.assign(nodos_visitados.begin(), nodos_visitados.end());
+            std::sort(arbol.nodos.begin(), arbol.nodos.end());
+            arbol.aristas = std::move(aristas_arbol);
+
+            candidatos.push_back(std::move(arbol));
         }
-        int c = menorColorLibre(ady, color, mejor, marca, sello++);
-        color[mejor] = c;
-        for (int v : ady[mejor])
-            if (color[v] < 0 && !vecinoUsa[v][c]) {
-                vecinoUsa[v][c] = 1;
-                sat[v]++;
-            }
-    }
-    return color;
-}
 
-// ---------------------------------------------------------------- mejora
-// Iterated greedy: se vuelve a colorear con un orden que agrupa las clases de
-// color existentes (en orden aleatorio). Este metodo nunca aumenta el numero de
-// colores y a menudo lo reduce.
-vector<int> mejorarIteradoGoloso(const Grafo& ady, vector<int> color, int iteraciones) {
-    int n = ady.size();
-    mt19937 rng(12345);
-    int maxG = 0;
-    for (auto& v : ady) maxG = max(maxG, (int)v.size());
-    vector<int> marca(maxG + 2, -1);
-    int sello = 0;
-
-    vector<int> mejor = color;
-    int mejorK = numColores(mejor);
-    for (int it = 0; it < iteraciones; it++) {
-        int k = numColores(color);
-        vector<vector<int>> clases(k);
-        for (int u = 0; u < n; u++) clases[color[u]].push_back(u);
-
-        vector<int> idx(k);
-        iota(idx.begin(), idx.end(), 0);
-        shuffle(idx.begin(), idx.end(), rng);
-
-        vector<int> nuevo(n, -1);
-        for (int c : idx)
-            for (int u : clases[c])
-                nuevo[u] = menorColorLibre(ady, nuevo, u, marca, sello++);
-
-        color = nuevo;
-        if (numColores(color) < mejorK) {
-            mejorK = numColores(color);
-            mejor = color;
-        }
-    }
-    return mejor;
-}
-
-// ---------------------------------------------------------------- cota inferior
-// Clique golosa: cualquier clique de tamano k obliga a usar al menos k colores.
-int cliqueGolosa(const Grafo& ady) {
-    int n = ady.size();
-    int palabras = (n + 63) / 64;
-    vector<vector<uint64_t>> mat(n, vector<uint64_t>(palabras, 0));
-    for (int u = 0; u < n; u++)
-        for (int v : ady[u]) mat[u][v / 64] |= (1ULL << (v % 64));
-    auto conectados = [&](int a, int b) { return (mat[a][b / 64] >> (b % 64)) & 1ULL; };
-
-    int mejor = 0;
-    for (int ini = 0; ini < n; ini++) {
-        vector<int> clique = {ini};
-        vector<int> cand = ady[ini];
-        sort(cand.begin(), cand.end(), [&](int a, int b) {
-            return ady[a].size() > ady[b].size();
+        // Ordenar por complejidad del árbol: primero mayor número de nodos en el árbol, luego mayor profundidad
+        std::sort(candidatos.begin(), candidatos.end(), [](const ArbolCrafteo& a, const ArbolCrafteo& b) {
+            if (a.total_nodos != b.total_nodos) return a.total_nodos > b.total_nodos;
+            if (a.profundidad != b.profundidad) return a.profundidad > b.profundidad;
+            return a.nodo_raiz < b.nodo_raiz;
         });
-        for (int c : cand) {
-            bool ok = true;
-            for (int q : clique)
-                if (!conectados(c, q)) { ok = false; break; }
-            if (ok) clique.push_back(c);
+
+        const std::size_t limite = std::min<std::size_t>(10, candidatos.size());
+        std::vector<ArbolCrafteo> top10(
+            std::make_move_iterator(candidatos.begin()),
+            std::make_move_iterator(candidatos.begin() + limite));
+
+        std::cout << "=== TOP " << top10.size() << " ÁRBOLES DE CRAFTEO MÁS COMPLEJOS (DFS) ===\n";
+        for (std::size_t i = 0; i < top10.size(); ++i) {
+            const auto& arb = top10[i];
+            std::cout << "  #" << (i + 1) << " " << nodos_[arb.nodo_raiz].nombre
+                      << " -> " << arb.total_nodos << " ítems en el árbol, "
+                      << "profundidad " << arb.profundidad << "\n";
         }
-        mejor = max(mejor, (int)clique.size());
+
+        return top10;
     }
-    return mejor;
-}
 
-// ---------------------------------------------------------------- main
+    // Dibuja los árboles del Top 10 en un HTML interactivo con selector lateral
+    void dibujar_top_arboles(const std::vector<ArbolCrafteo>& top10, const std::string& fichero) const {
+        if (top10.empty()) {
+            throw std::runtime_error("No hay árboles de crafteo para dibujar.");
+        }
+
+        std::ofstream html(fichero);
+        if (!html) {
+            throw std::runtime_error("No se puede escribir " + fichero);
+        }
+
+        // Icono SVG embebido de respaldo por si algún sprite no existe en la wiki
+        const std::string fallback_svg =
+            "data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\">"
+            "<rect width=\"32\" height=\"32\" rx=\"6\" fill=\"%23334155\" stroke=\"%2338bdf8\" stroke-width=\"2\"/>"
+            "<text x=\"16\" y=\"21\" font-size=\"16\" text-anchor=\"middle\" fill=\"%23f8fafc\">?</text></svg>";
+
+        html << "<!doctype html>\n<html lang='es'>\n<head>\n<meta charset='utf-8'>\n"
+                "<meta name='referrer' content='no-referrer'>\n"
+                "<title>Top 10 Árboles de Crafteo - Terraria</title>\n"
+                "<script src='https://unpkg.com/vis-network/standalone/umd/vis-network.min.js'></script>\n"
+                "<style>\n"
+                "  body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #f1f5f9; display: flex; height: 100vh; }\n"
+                "  #panel { width: 340px; background: #1e293b; padding: 16px; border-right: 1px solid #334155; overflow-y: auto; }\n"
+                "  #grafo { flex: 1; height: 100%; background: radial-gradient(circle at center, #1e293b 0%, #0f172a 100%); }\n"
+                "  h2 { margin: 0 0 12px 0; font-size: 1.1rem; color: #38bdf8; }\n"
+                "  .card { display: flex; align-items: center; gap: 10px; padding: 10px; margin-bottom: 8px; background: #0f172a; "
+                "          border: 1px solid #334155; border-radius: 8px; cursor: pointer; transition: 0.15s; }\n"
+                "  .card:hover, .card.activo { border-color: #38bdf8; background: #172554; }\n"
+                "  .card img { width: 32px; height: 32px; object-fit: contain; image-rendering: pixelated; }\n"
+                "  .rank { background: #38bdf8; color: #0f172a; font-weight: 800; padding: 2px 7px; border-radius: 4px; font-size: 0.8rem; }\n"
+                "</style>\n</head>\n<body>\n"
+                "<div id='panel'>\n"
+                "  <h2>Top 10 Crafteos Más Complejos</h2>\n";
+
+        for (std::size_t i = 0; i < top10.size(); ++i) {
+            const auto& arb = top10[i];
+            const Nodo& nd = nodos_[arb.nodo_raiz];
+            html << "  <div class='card" << (i == 0 ? " activo" : "") << "' onclick='mostrarArbol(" << i << ", this)'>\n"
+                    "    <span class='rank'>#" << (i + 1) << "</span>\n"
+                    "    <img src='" << escapar_html(nd.imagen) << "' onerror=\"this.src='" << fallback_svg << "'\">\n"
+                    "    <div><div style='font-weight:600;'>" << escapar_html(nd.nombre) << "</div>"
+                    "<small style='color:#94a3b8;'>" << arb.total_nodos << " ítems · Profundidad " << arb.profundidad << "</small></div>\n"
+                    "  </div>\n";
+        }
+
+        html << "</div>\n<div id='grafo'></div>\n<script>\nconst arboles = [\n";
+
+        for (const auto& arb : top10) {
+            html << "  {\n    nodos: [\n";
+            for (int idx : arb.nodos) {
+                const Nodo& nd = nodos_[idx];
+                const bool es_raiz = (idx == arb.nodo_raiz);
+                html << "      { id: " << idx
+                     << ", label: '" << escapar_js(nd.nombre) << "'"
+                     << ", shape: 'image'"
+                     << ", image: '" << escapar_js(nd.imagen) << "'"
+                     << ", brokenImage: '" << fallback_svg << "'"
+                     << ", size: " << (es_raiz ? 28 : 20)
+                     << ", font: { color: '" << (es_raiz ? "#facc15" : "#f8fafc") << "', size: " << (es_raiz ? 15 : 12) << ", bold: " << (es_raiz ? "true" : "false") << " } },\n";
+            }
+            html << "    ],\n    aristas: [\n";
+            for (const auto& ar : arb.aristas) {
+                html << "      { from: " << ar.origen
+                     << ", to: " << ar.destino
+                     << ", label: 'x" << ar.cant_req << "'"
+                     << ", title: 'Mesa: " << escapar_js(ar.estacion) << " (Produce x" << ar.cant_prod << ")'"
+                     << ", arrows: 'to'"
+                     << ", smooth: { type: 'cubicBezier', forceDirection: 'vertical', roundness: 0.4 }"
+                     << ", color: { color: '#475569', highlight: '#38bdf8' }"
+                     << ", font: { color: '#94a3b8', size: 11, strokeWidth: 0 } },\n";
+            }
+            html << "    ]\n  },\n";
+        }
+
+        html << "];\n"
+                "const container = document.getElementById('grafo');\n"
+                "let network = null;\n"
+                "function mostrarArbol(idx, el) {\n"
+                "  document.querySelectorAll('.card').forEach(c => c.classList.remove('activo'));\n"
+                "  if (el) el.classList.add('activo');\n"
+                "  const data = { nodes: new vis.DataSet(arboles[idx].nodos), edges: new vis.DataSet(arboles[idx].aristas) };\n"
+                "  const options = {\n"
+                "    layout: { hierarchical: { enabled: true, direction: 'UD', sortMethod: 'directed', levelSeparation: 110, nodeSpacing: 130, treeSpacing: 160 } },\n"
+                "    physics: false,\n"
+                "    interaction: { hover: true, navigationButtons: true }\n"
+                "  };\n"
+                "  if (network) network.destroy();\n"
+                "  network = new vis.Network(container, data, options);\n"
+                "}\n"
+                "mostrarArbol(0, null);\n"
+                "</script>\n</body>\n</html>\n";
+    }
+
+private:
+    int dfs_explorar(int actual, std::vector<int>& estado,
+                     std::unordered_set<int>& nodos_visitados,
+                     std::vector<AristaVisual>& aristas_arbol) const {
+        nodos_visitados.insert(actual);
+        if (estado[actual] != 0) {
+            return 0;
+        }
+        estado[actual] = 1;  // En exploración
+
+        int max_prof_hijos = 0;
+        for (const Arco& arco : adyacencia_[actual]) {
+            if (estado[arco.destino] == 1) {
+                continue;  // Evitar retroceso si hubiera algún ciclo
+            }
+            aristas_arbol.push_back(
+                {actual, arco.destino, arco.cant_req, arco.cant_prod, arco.estacion});
+
+            const int prof_hijo = dfs_explorar(arco.destino, estado, nodos_visitados, aristas_arbol);
+            if (prof_hijo > max_prof_hijos) {
+                max_prof_hijos = prof_hijo;
+            }
+        }
+
+        estado[actual] = 2;  // Completado
+        return adyacencia_[actual].empty() ? 0 : (1 + max_prof_hijos);
+    }
+
+    static std::string escapar_js(const std::string& s) {
+        std::string out;
+        for (char c : s) {
+            if (c == '\'') out += "\\'";
+            else if (c == '\\') out += "\\\\";
+            else out += c;
+        }
+        return out;
+    }
+
+    static std::string escapar_html(const std::string& s) {
+        std::string out;
+        for (char c : s) {
+            if (c == '<') out += "\x26" "lt;";
+            else if (c == '>') out += "\x26" "gt;";
+            else if (c == '&') out += "\x26" "amp;";
+            else if (c == '"') out += "\x26" "quot;";
+            else out += c;
+        }
+        return out;
+    }
+
+    std::vector<Nodo> nodos_;
+    std::vector<std::vector<Arco>> adyacencia_;
+    std::unordered_map<Id, int> indice_;
+};
+
 int main(int argc, char* argv[]) {
-    string ruta = (argc > 1) ? argv[1] : "output/facebook.txt";
-    string salida = "output/coloracion.txt";
-
-    Grafo ady;
-    if (!cargarGrafo(ruta, ady)) return 1;
-
-    int n = ady.size();
-    long long suma = 0;
-    for (auto& v : ady) suma += v.size();
-    cout << "Usuarios: " << n << " | Relaciones: " << suma / 2 << "\n\n";
-
-    auto t0 = chrono::steady_clock::now();
-    int degeneracion;
-    vector<int> cDeg = colorearDegeneracion(ady, degeneracion);
-    vector<int> cDsa = colorearDSATUR(ady);
-    vector<int> cMej = mejorarIteradoGoloso(ady, cDsa, 3000);
-    int cota = cliqueGolosa(ady);
-    auto t1 = chrono::steady_clock::now();
-
-    if (!esValida(ady, cDeg) || !esValida(ady, cDsa) || !esValida(ady, cMej)) {
-        cerr << "Error: coloracion invalida\n";
+    if (argc < 2) {
+        std::cerr << "Uso: ./terraria FICHERO [--dibujar]\n";
         return 1;
     }
 
-    const vector<int>* mejorPtr = &cDeg;
-    for (const vector<int>* c : {&cDsa, &cMej})
-        if (numColores(*c) < numColores(*mejorPtr)) mejorPtr = c;
-    const vector<int>& mejor = *mejorPtr;
-    int usados = numColores(mejor);
+    const bool dibujar = (argc >= 3 && std::string(argv[2]) == "--dibujar");
 
-    cout << "Cota inferior (clique):          " << cota << " grupos\n";
-    cout << "Coloracion por degeneracion:     " << numColores(cDeg)
-         << " grupos (maximo posible: " << degeneracion + 1 << ")\n";
-    cout << "Coloracion DSATUR:               " << numColores(cDsa) << " grupos\n";
-    cout << "DSATUR + iterated greedy:        " << numColores(cMej) << " grupos\n";
-    cout << "Tiempo: "
-         << chrono::duration<double>(t1 - t0).count() << " s\n\n";
+    try {
+        const Grafo grafo(argv[1]);
 
-    cout << "Minimo numero de grupos encontrado: " << usados << "\n";
-    if (usados == cota)
-        cout << "Es OPTIMO (coincide con la cota inferior).\n";
-    else
-        cout << "El minimo real esta entre " << cota << " y " << usados << ".\n";
+        // 1. Ejecutar DFS para obtener el Top 10 de árboles de crafteo más complejos
+        const std::vector<ArbolCrafteo> top10 = grafo.dfs();
 
-    // Tamano de cada grupo
-    vector<int> tam(usados, 0);
-    for (int c : mejor) tam[c]++;
-    cout << "Tamano del grupo mayor: " << *max_element(tam.begin(), tam.end())
-         << " | menor: " << *min_element(tam.begin(), tam.end()) << "\n";
-
-    // Guardar la asignacion: una linea "usuario grupo"
-    ofstream out(salida);
-    for (int u = 0; u < n; u++) out << u << " " << mejor[u] << "\n";
-    cout << "Asignacion guardada en " << salida << "\n";
-    return 0;
+        // 2. Dibujar el Top 10 en pantalla con sus nodos, aristas, nombres e imágenes
+        if (dibujar && !top10.empty()) {
+            const std::string fichero_html = "crafteo.html";
+            grafo.dibujar_top_arboles(top10, fichero_html);
+            std::cout << "\nVisualización guardada en " << fichero_html << '\n';
+#if defined(__APPLE__)
+            const std::string abrir = "open ";
+#else
+            const std::string abrir =
+                std::getenv("WSL_DISTRO_NAME") ? "explorer.exe " : "xdg-open ";
+#endif
+            if (std::system((abrir + fichero_html + " >/dev/null 2>&1 &").c_str()) != 0) {
+                std::cout << "Ábrelo manualmente en el navegador.\n";
+            }
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "Error: " << error.what() << '\n';
+        return 1;
+    }
 }

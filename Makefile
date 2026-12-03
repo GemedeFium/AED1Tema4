@@ -1,9 +1,11 @@
 CXX := g++
 CXXFLAGS := -std=c++17 -Wall -Wextra -pedantic -O2
-PROGRAMA := output/coloracion
+PROGRAMA := output/terraria
 FUENTE := src/main.cpp
-TARBALL := data/facebook.tar.gz
-DATASET := output/facebook.txt
+SCRIPT_PY := scripts/build_terraria_graph.py
+DATASET := data/terraria.graph
+ITEM ?= Zenith
+HTML := crafteo.html
 
 .PHONY: all descargar run clean
 
@@ -14,13 +16,13 @@ $(PROGRAMA): $(FUENTE)
 	$(CXX) $(CXXFLAGS) $(FUENTE) -o $(PROGRAMA)
 
 descargar:
-	python3 scripts/descargar_mapa.py -i $(TARBALL) -o $(DATASET)
+	python3 $(SCRIPT_PY)
 
 run: all
 	@test -f $(DATASET) || $(MAKE) descargar
-	./$(PROGRAMA) $(DATASET)
+	./$(PROGRAMA) $(DATASET) --dibujar
 
 clean:
 	rm -f $(PROGRAMA)
 	rm -f $(DATASET)
-	rm -f output/coloracion.txt
+	rm -f $(HTML)
